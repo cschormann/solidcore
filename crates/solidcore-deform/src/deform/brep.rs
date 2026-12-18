@@ -420,18 +420,21 @@ pub fn deform_brep(
             continue;
         };
         let interval = topo_edge::interval(&out, e)?;
-        let start_pt = topo_edge::start_vertex(&out, e)?.and_then(|v| {
-            mapped_vertices
-                .get(&v)
-                .copied()
-                .or_else(|| out.vertex(v).ok().map(|vx| vx.point))
-        });
-        let end_pt = topo_edge::end_vertex(&out, e)?.and_then(|v| {
-            mapped_vertices
-                .get(&v)
-                .copied()
-                .or_else(|| out.vertex(v).ok().map(|vx| vx.point))
-        });
+        // Prototype (lattice-deform): an end is pinned to its moved vertex only where the source
+        // curve meets that vertex. Imported edges may end within their tolerance of it instead
+        // (seen: 2.5e-3 mm after a cusp heal trimmed the curve); pinned, the fit could never come
+        // nearer Φ∘C than that gap. Unpinned, the vertex gap is certified with the others.
+        let (c0, c1) = (curve.evaluate_point(k, interval.min())?, curve.evaluate_point(k, interval.max())?);
+        let pin = |v: Option<VertexId>, c: Point3| -> Option<Point3> {
+            let v = v?;
+            let at = out.vertex(v).ok()?.point;
+            if diag() && (at - c).length() > 1e-7 {
+                eprintln!("[diag] edge end {:.3e} from its vertex: not pinned", (at - c).length());
+            }
+            ((at - c).length() <= 1e-7).then(|| mapped_vertices.get(&v).copied().unwrap_or(at))
+        };
+        let start_pt = pin(topo_edge::start_vertex(&out, e)?, c0);
+        let end_pt = pin(topo_edge::end_vertex(&out, e)?, c1);
         let (refitted, bound) = refit_curve(k, curve, interval, start_pt, end_pt, map, fit_tol)?;
         mapped_curves.insert(e, refitted);
         edge_bounds.insert(e, bound);
@@ -1080,9 +1083,30 @@ fn interp_dense(
     // v direction: the transposed problem, all rows at once (row j holds the nu points).
     let rhs: Vec<Vec<f64>> = (0..nv).map(|j| (0..nu).flat_map(|i| [tmp[i][3 * j], tmp[i][3 * j + 1], tmp[i][3 * j + 2]]).collect()).collect();
     let x = solve_dense_rows(av, rhs).ok_or_else(singular)?;
-    let net = (0..nu)
-        .map(|i| (0..nv).map(|j| Vec3::new(x[j][3 * i], x[j][3 * i + 1], x[j][3 * i + 2]).to_cpoint()).collect())
-        .collect();
+    let mut pts: Vec<Vec<Vec3>> =
+        (0..nu).map(|i| (0..nv).map(|j| Vec3::new(x[j][3 * i], x[j][3 * i + 1], x[j][3 * i + 2])).collect()).collect();
+    // Prototype (lattice-deform): a boundary the samples collapse to one point (a pole: a wing tip,
+    // a nose) gets exactly one control point along it. Interpolation leaves its row a rounding
+    // apart, which the kernel's check refuses ("Bad Surf Pole Approximation") and which can fold
+    // the net beside it. The surface moves by at most the spread, under 1e-6 mm; certified after.
+    const POLE_SPREAD: f64 = 1e-6;
+    let collapse = |line: &[Vec3]| -> Option<Vec3> {
+        let n = line.len() as f64;
+        let c = line.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p) * (1.0 / n);
+        line.iter().all(|p| (*p - c).length() <= POLE_SPREAD).then_some(c)
+    };
+    for (gi, ci) in [(0, 0), (nu - 1, nu - 1)] {
+        if let Some(c) = collapse(&grid[gi]) {
+            pts[ci].iter_mut().for_each(|p| *p = c);
+        }
+    }
+    for (gj, cj) in [(0, 0), (nv - 1, nv - 1)] {
+        let col: Vec<Vec3> = grid.iter().map(|r| r[gj]).collect();
+        if let Some(c) = collapse(&col) {
+            pts.iter_mut().for_each(|r| r[cj] = c);
+        }
+    }
+    let net = pts.into_iter().map(|r| r.into_iter().map(|p| p.to_cpoint()).collect()).collect();
     crate::nurbs::srf_basic::Surface::new(net, 3, 3, knu_vec, knv_vec)
 }
 
@@ -1912,6 +1936,9 @@ fn certify_curve_fit(
         };
         let err_mid = v3_sub(fit_mid, box_to_v3(phi_mid_box));
         if v3_norm_lower(err_mid) > tol {
+            if diag() {
+                eprintln!("[diag]   curve REAL FIT ERROR >= {:.3e} at t [{ta:.6},{tb:.6}] (depth {depth}); curve {}", v3_norm_lower(err_mid), curve_summary(orig, ts));
+            }
             return Ok(CertOutcome::NeedsRefine {
                 refine_u: true,
                 refine_v: false,
@@ -1959,6 +1986,9 @@ fn certify_curve_fit(
             continue;
         }
         if depth >= MAX_CERT_DEPTH {
+            if diag() {
+                eprintln!("[diag]   curve LOOSE BOUND {bound:.3e} (1st {first_order:.3e}, mid {:.3e}) at t [{ta:.8},{tb:.8}]; |C'| <= {:.3e}; curve {}", v3_norm_upper(err_mid), v3_norm_upper(orig_dp), curve_summary(orig, ts));
+            }
             return Ok(CertOutcome::NeedsRefine {
                 refine_u: true,
                 refine_v: false,
@@ -1969,6 +1999,20 @@ fn certify_curve_fit(
     }
 
     Ok(CertOutcome::Certified(worst))
+}
+
+/// Diagnostic: a curve's kind, its fitted range and, for a spline, its degree and knots.
+fn curve_summary(c: &Curve, ts: &[f64]) -> String {
+    let kind = format!("{:?}", c.kind());
+    let head: String = kind.split(['(', ' ', '{']).next().unwrap_or("?").into();
+    let mut s = format!("{head} t[{:.6},{:.6}]", ts.first().copied().unwrap_or(0.0), ts.last().copied().unwrap_or(0.0));
+    if let CurveKind::BSpline(b) = c.clone().into_kind() {
+        if let Ok((k, m)) = b.knots(None) {
+            let ks: Vec<String> = k.iter().zip(&m).map(|(x, n)| format!("{x:.5}x{n}")).collect();
+            s += &format!(" degree {:?} knots [{}]", b.degree(), ks.join(", "));
+        }
+    }
+    s
 }
 
 /// Certify every rebuilt face's UV trim curve gap `|C'(t) - S'(p_eu(t))|` and vertex gap
@@ -1988,7 +2032,12 @@ fn certify_and_update_tolerances(
     // `validate_pointers` rejects edge/vertex tolerances exceeding `1000 * brep.tolerance`.
     // Tighten the interval enclosure target so even after safety factors (`1.05x` / `2.02x`)
     // every certified edge/vertex tolerance stays strictly below that cap.
-    let max_entity_tol = 450.0 * b.tolerance().max(k.tolerances.zone_tol_3d);
+    // Prototype (lattice-deform): one cap per factor, edges' (1.05x: 900x) apart from vertices'
+    // (2.02x: 490x), so an imported edge already loose by most of its share (a cusp-healed
+    // trim, 3e-3 mm against a 1e-5 body tolerance) is not held to the vertices' tighter cap.
+    let base_tol = b.tolerance().max(k.tolerances.zone_tol_3d);
+    let max_entity_tol = 900.0 * base_tol;
+    let max_vertex_tol = 490.0 * base_tol;
 
     // Prototype (lattice-deform): the trim-gap proofs only read the body, so they are listed
     // first and, where `parallel`, worked out beside each other on the kernel's workers; the
@@ -2004,6 +2053,9 @@ fn certify_and_update_tolerances(
         eps_e: f64,
         eps_f: f64,
         allowed: f64,
+        /// The old single cap's target, tried first: the enclosure refines only until its bound
+        /// is under its target, so a looser target alone would give looser tolerances.
+        tight: f64,
     }
     let br: &Brep = b;
     let mut jobs: Vec<GapJob<'_>> = Vec::new();
@@ -2035,11 +2087,16 @@ fn certify_and_update_tolerances(
                 let allowed =
                     round_up(tol.max(eps_e + eps_f + br.edge(e)?.tolerance + br.face(f)?.tolerance))
                         .min(max_entity_tol);
-                jobs.push(GapJob { f, e, edge_curve, uv_curve, surface, interval, eps_e, eps_f, allowed });
+                let tight = allowed.min(max_vertex_tol.min(450.0 * base_tol));
+                jobs.push(GapJob { f, e, edge_curve, uv_curve, surface, interval, eps_e, eps_f, allowed, tight });
             }
         }
     }
-    let gap_of = |kk: &Kernel, j: &GapJob<'_>| {
+    let gap_of = |kk: &Kernel, j: &GapJob<'_>| -> Result<f64> {
+        let g = enclose_edge_trim_gap(kk, j.edge_curve, j.uv_curve, j.surface, j.interval, j.tight)?;
+        if g.is_finite() && g <= j.tight || j.allowed <= j.tight {
+            return Ok(g);
+        }
         enclose_edge_trim_gap(kk, j.edge_curve, j.uv_curve, j.surface, j.interval, j.allowed)
     };
     let beside = if parallel && jobs.len() > 1 && !solidcore_kernel::works_alone(k) {
@@ -2056,7 +2113,7 @@ fn certify_and_update_tolerances(
                 .take(k)?,
             None => gap_of(k, j)?,
         };
-        let GapJob { f, e, edge_curve, uv_curve, surface, interval, eps_e, eps_f, allowed } = *j;
+        let GapJob { f, e, edge_curve, uv_curve, surface, interval, eps_e, eps_f, allowed, .. } = *j;
         let b = br;
         if diag() && !(gap.is_finite() && gap <= allowed) {
             let kind = |d: String| -> String { d.split(['(', ' ', '{']).next().unwrap_or("?").into() };
@@ -2111,7 +2168,7 @@ fn certify_and_update_tolerances(
                     },
                 );
                 let v_gap = v3_norm_upper(diff);
-                let v_allowed = round_up(allowed + b.vertex(v)?.tolerance);
+                let v_allowed = round_up(allowed + b.vertex(v)?.tolerance).min(max_vertex_tol);
                 if !(v_gap.is_finite() && v_gap <= v_allowed) {
                     return Err(SolidError::invalid_input(
                         OP,
