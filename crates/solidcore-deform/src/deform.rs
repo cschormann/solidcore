@@ -97,4 +97,14 @@ pub trait SpaceMap {
         let _ = (k, p_box);
         Ok(None)
     }
+
+    /// Prototype (lattice-deform): the map as one that may be shared between threads, where
+    /// it is (`Some(self)` from an implementation that is `Sync`). [`deform_brep`] then refits
+    /// the faces' surfaces beside each other on the kernel's workers
+    /// ([`solidcore_kernel::work_out_beside`]), taking the answers in face order, so the
+    /// result is the same as refitting them one after another. `None` (the default) keeps
+    /// every refit on the calling thread.
+    fn as_sync(&self) -> Option<&(dyn SpaceMap + Sync)> {
+        None
+    }
 }

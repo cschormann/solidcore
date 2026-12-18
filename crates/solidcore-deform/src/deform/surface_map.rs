@@ -1683,6 +1683,32 @@ impl<'a> PreparedSurface<'a> {
         }))
     }
 
+    /// Prototype (lattice-deform): a procedural blend as its certified NURBS net, with the
+    /// net's bound `b` (`|S − net| ≤ b` pointwise at equal parameters). The net is prepared
+    /// exactly (no `form_slack`: the blend is not a polynomial of the net's degree, so the
+    /// derivative pads of `form_slack` would not be sound); the caller pays for `b` itself.
+    pub(crate) fn of_blend_net(k: &Kernel, surf: &'a Surface) -> Result<Option<(Self, f64)>> {
+        let SurfaceKind::ProceduralBlend(pb) = surf.kind_with_nurb(k)? else {
+            return Ok(None);
+        };
+        let bound = pb.bound();
+        if !(bound.is_finite() && bound >= 0.0) {
+            return Ok(None);
+        }
+        let Ok(nurbs) = Nurbs::of(pb.net()) else {
+            return Ok(None);
+        };
+        let min_span = min_positive_knot_span(&nurbs.u).min(min_positive_knot_span(&nurbs.v));
+        Ok(Some((
+            Self::Nurbs {
+                nurbs,
+                form_slack: 0.0,
+                min_span,
+            },
+            bound,
+        )))
+    }
+
     /// A bound on the float rounding of a point the surface's evaluator returns over `u`×`v`,
     /// plus that of `hit - P` and its two dot products for any `P` within `far` of the origin
     /// per coordinate. Rounding scales with the terms summed, not the result: the control net

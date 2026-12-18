@@ -273,6 +273,35 @@ pub fn apply_deformed_geometry(
     >,
     rebuild_faces: &std::collections::BTreeSet<crate::topology::FaceId>,
 ) -> Result<()> {
+    apply_deformed_geometry_with(k, b, mapped_vertices, mapped_curves, mapped_surfaces, rebuild_faces, None)
+}
+
+/// Prototype (lattice-deform): [`apply_deformed_geometry`] with the rebuilt faces' UV trim
+/// curves given. With `kept = Some((pcurves, project))`, each listed edgeuse gets its listed
+/// curve and only the faces in `project` (those with an edgeuse not listed) are projected;
+/// the others skip both projections (the one in `replace_surface` and the one after it),
+/// whose curves the listed ones replace anyway, and so also the edge tolerances those
+/// projections raise to fit their own curves. `None`
+/// projects every rebuilt face, as [`apply_deformed_geometry`].
+#[allow(clippy::type_complexity)]
+pub fn apply_deformed_geometry_with(
+    k: &mut Kernel,
+    b: &mut Brep,
+    mapped_vertices: &std::collections::BTreeMap<crate::topology::VertexId, crate::math::Point3>,
+    mapped_curves: std::collections::BTreeMap<
+        crate::topology::EdgeId,
+        crate::curve::curve::p2::Curve,
+    >,
+    mapped_surfaces: std::collections::BTreeMap<
+        crate::topology::FaceId,
+        crate::surface::surface::p2::Surface,
+    >,
+    rebuild_faces: &std::collections::BTreeSet<crate::topology::FaceId>,
+    kept: Option<(
+        &[(crate::topology::EdgeuseId, crate::curve::curve::p2::Curve)],
+        &std::collections::BTreeSet<crate::topology::FaceId>,
+    )>,
+) -> Result<()> {
     plain_edit(k, b, |k, b, env| {
         let mut notifications = Some(env);
         ignore_status(notify_pre_edit(k, b, notifications.as_deref_mut()))?;
@@ -303,6 +332,9 @@ pub fn apply_deformed_geometry(
         for (f, new_surface) in mapped_surfaces {
             ignore_status(notify_face_pre_edit(k, b, f, notifications.as_deref_mut()))?;
             let mut modified = Vec::new();
+            // (with the trim curves given, a face that is not projected skips
+            // `replace_surface`'s projection too: its curves are removed just below)
+            let project = kept.is_none_or(|(_, project)| project.contains(&f));
             replace_surface(
                 k,
                 b,
@@ -310,7 +342,7 @@ pub fn apply_deformed_geometry(
                 new_surface,
                 false,
                 Some(&mut modified),
-                true,
+                project,
                 notifications.as_deref_mut(),
             )?;
             for mf in modified {
@@ -321,6 +353,9 @@ pub fn apply_deformed_geometry(
         }
 
         for &f in rebuild_faces {
+            if kept.is_some_and(|(_, project)| !project.contains(&f)) {
+                continue;
+            }
             with_notifications(b, notifications.as_deref_mut(), None, |b, env, _| {
                 crate::topology::face::p3::create_uv_trim_curves_notified(
                     k,
@@ -332,6 +367,19 @@ pub fn apply_deformed_geometry(
                 )
                 .map(|_| ())
             })?;
+        }
+
+        if let Some((pcurves, _)) = kept {
+            for (eu, c) in pcurves {
+                crate::topology::edgeuse::p1::set_uv_trim_curve(
+                    b,
+                    *eu,
+                    crate::topology::edgeuse::p1::UvTrimCurveArg::New(Box::new(c.clone())),
+                    0.0,
+                    true,
+                    None,
+                )?;
+            }
         }
 
         if brep_regions(b)?.len() > 1 {
