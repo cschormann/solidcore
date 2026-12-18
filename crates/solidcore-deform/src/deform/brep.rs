@@ -822,7 +822,7 @@ fn refit_surface(
             let kind: String = kind.split(['(', ' ', '{']).next().unwrap_or("?").into();
             let o = match &outcome {
                 CertOutcome::Certified(b) => format!("certified bound {b:.3e}"),
-                CertOutcome::NeedsRefine { .. } => "needs refine".into(),
+                CertOutcome::NeedsRefine { .. } | CertOutcome::FailedCells(_) => "needs refine".into(),
                 CertOutcome::Uncertifiable => "UNCERTIFIABLE".into(),
             };
             eprintln!(
@@ -831,7 +831,11 @@ fn refit_surface(
         }
         match outcome {
             CertOutcome::Certified(bound) => return Ok((candidate, bound)),
-            CertOutcome::NeedsRefine { refine_u, refine_v } => {
+            CertOutcome::NeedsRefine { .. } | CertOutcome::FailedCells(_) => {
+                let (refine_u, refine_v) = match outcome {
+                    CertOutcome::NeedsRefine { refine_u, refine_v } => (refine_u, refine_v),
+                    _ => (true, true),
+                };
                 let next_u = if refine_u && nu < MAX_SAMPLES {
                     (nu.saturating_sub(1) * 2 + 1).min(MAX_SAMPLES)
                 } else {
@@ -861,8 +865,11 @@ fn refit_surface(
     }
 }
 
-/// Most samples per direction for [`refit_surface_spans`] (all spans together).
+/// Most samples in one span of [`refit_surface_spans`], per direction.
 const MAX_SPAN_SAMPLES: usize = 257;
+/// Prototype (lattice-deform): most samples per direction for [`refit_surface_spans`], all spans
+/// together. Spans are doubled one by one where they fail, so this is rarely all used.
+const MAX_SURFACE_SAMPLES: usize = 1025;
 /// Prototype (lattice-deform): the span-wise edge curve fit's own budget. An edge with many
 /// spans (a round along a long B-spline outline: 20+) runs out of `MAX_SPAN_SAMPLES` at a few
 /// samples per span; a curve's dense solve stays cheap at this size.
@@ -906,10 +913,16 @@ fn source_breaks(k: &Kernel, surface: &Surface, dom: &Extent2d) -> Result<(Vec<f
 /// source's parameterization there) at each interior breakpoint. A C⁰ joint (triple knot) is
 /// refused by `check_brep` ("Bad Surf Discontinuity"). Points = control points = `spans·per+1`.
 fn span_params_knots(b: &[f64], per: usize) -> (Vec<f64>, Vec<f64>) {
+    span_params_knots_each(b, &vec![per; b.len() - 1])
+}
+
+/// [`span_params_knots`] with its own sample count per span (each at least 3).
+fn span_params_knots_each(b: &[f64], pers: &[usize]) -> (Vec<f64>, Vec<f64>) {
     let m = b.len() - 1;
-    let mut params = Vec::with_capacity(m * per + 1);
+    let mut params = Vec::with_capacity(pers.iter().sum::<usize>() + 1);
     let mut knots = vec![b[0]; 4];
     for i in 0..m {
+        let per = pers[i];
         let (a, c) = (b[i], b[i + 1]);
         for j in 0..per {
             params.push(if j == 0 { a } else { a + (c - a) * (j as f64 / per as f64) });
@@ -999,6 +1012,54 @@ fn solve_dense(mut a: Vec<Vec<f64>>, mut b: Vec<[f64; 3]>) -> Option<Vec<[f64; 3
     Some(b)
 }
 
+/// Solves `a · x = b` for many right-hand sides at once (rows of `b`), one elimination with
+/// partial pivoting; `None` when singular.
+fn solve_dense_rows(mut a: Vec<Vec<f64>>, mut b: Vec<Vec<f64>>) -> Option<Vec<Vec<f64>>> {
+    let n = a.len();
+    let w = b.first().map_or(0, Vec::len);
+    for col in 0..n {
+        let piv = (col..n).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
+        if a[piv][col].abs() < 1e-14 {
+            return None;
+        }
+        a.swap(col, piv);
+        b.swap(col, piv);
+        let (top, rest) = a.split_at_mut(col + 1);
+        let (btop, brest) = b.split_at_mut(col + 1);
+        let (prow, pb) = (&top[col], &btop[col]);
+        for (row, brow) in rest.iter_mut().zip(brest.iter_mut()) {
+            let f = row[col] / prow[col];
+            if f == 0.0 {
+                continue;
+            }
+            for c in col..n {
+                row[c] -= f * prow[c];
+            }
+            for d in 0..w {
+                brow[d] -= f * pb[d];
+            }
+        }
+    }
+    for r in (0..n).rev() {
+        for c in r + 1..n {
+            let f = a[r][c];
+            if f == 0.0 {
+                continue;
+            }
+            let (head, tail) = b.split_at_mut(c);
+            let bc = &tail[0];
+            for d in 0..w {
+                head[r][d] -= f * bc[d];
+            }
+        }
+        let piv = a[r][r];
+        for d in 0..w {
+            b[r][d] /= piv;
+        }
+    }
+    Some(b)
+}
+
 /// Bicubic interpolation of `grid` at `us × vs` with the given (possibly multiple-knot) knot
 /// vectors, by dense collocation (the kernel's banded routine accepts simple knots only).
 fn interp_dense(
@@ -1013,25 +1074,23 @@ fn interp_dense(
     let au: Vec<Vec<f64>> = us.iter().map(|&t| basis_row(&knu_vec, 3, t, nu)).collect();
     let av: Vec<Vec<f64>> = vs.iter().map(|&t| basis_row(&knv_vec, 3, t, nv)).collect();
     let singular = || SolidError::invalid_input(OP, "span-wise interpolation matrix is singular");
-    // u direction, column by column.
-    let mut tmp = vec![vec![[0.0; 3]; nv]; nu];
-    for j in 0..nv {
-        let rhs: Vec<[f64; 3]> = (0..nu).map(|i| [grid[i][j].x, grid[i][j].y, grid[i][j].z]).collect();
-        let x = solve_dense(au.clone(), rhs).ok_or_else(singular)?;
-        for i in 0..nu {
-            tmp[i][j] = x[i];
-        }
-    }
-    // v direction, row by row.
-    let mut net = Vec::with_capacity(nu);
-    for row in tmp {
-        let x = solve_dense(av.clone(), row).ok_or_else(singular)?;
-        net.push(x.into_iter().map(|p| Vec3::new(p[0], p[1], p[2]).to_cpoint()).collect());
-    }
+    // u direction: all columns in one elimination (row i holds the nv points of grid row i).
+    let rhs: Vec<Vec<f64>> = (0..nu).map(|i| grid[i].iter().flat_map(|p| [p.x, p.y, p.z]).collect()).collect();
+    let tmp = solve_dense_rows(au, rhs).ok_or_else(singular)?;
+    // v direction: the transposed problem, all rows at once (row j holds the nu points).
+    let rhs: Vec<Vec<f64>> = (0..nv).map(|j| (0..nu).flat_map(|i| [tmp[i][3 * j], tmp[i][3 * j + 1], tmp[i][3 * j + 2]]).collect()).collect();
+    let x = solve_dense_rows(av, rhs).ok_or_else(singular)?;
+    let net = (0..nu)
+        .map(|i| (0..nv).map(|j| Vec3::new(x[j][3 * i], x[j][3 * i + 1], x[j][3 * i + 2]).to_cpoint()).collect())
+        .collect();
     crate::nurbs::srf_basic::Surface::new(net, 3, 3, knu_vec, knv_vec)
 }
 
-/// [`refit_surface`] span by span (see `source_breaks`), with per-span doubling.
+/// [`refit_surface`] span by span (see `source_breaks`), with per-span doubling. Prototype
+/// (lattice-deform): only the spans holding a failing cell are doubled, and only in the direction
+/// that is short of samples there: the error midway between two samples along a sample line of
+/// the other direction is the error of that direction's spacing alone (the fit interpolates
+/// every sample). Where neither midway error is large (the miss is between both lines), both.
 fn refit_surface_spans(
     k: &Kernel,
     surface: &Surface,
@@ -1044,11 +1103,18 @@ fn refit_surface_spans(
     let bv: Vec<f64> = std::iter::once(domain.v_min()).chain(iv).chain([domain.v_max()]).collect();
     let (mu, mv) = (bu.len() - 1, bv.len() - 1);
     // Start near the single-span fit's 5 samples, at least 3 intervals (a cubic) per span.
-    let mut pu = 4usize.div_ceil(mu).max(3);
-    let mut pv = 4usize.div_ceil(mv).max(3);
+    let mut pu = vec![4usize.div_ceil(mu).max(3); mu];
+    let mut pv = vec![4usize.div_ceil(mv).max(3); mv];
+    let span_of = |b: &[f64], x: f64| b.windows(2).position(|w| x < w[1]).unwrap_or(b.len() - 2);
+    // A span may double while it stays within its own budget, its direction's, and the grid's
+    // (the certifier's cell cap: as many cells as the old uniform 257 × 257 grid).
+    let budget = |pers: &[usize], i: usize, other: usize| {
+        let n = pers.iter().sum::<usize>() + pers[i];
+        pers[i] * 2 <= MAX_SPAN_SAMPLES - 1 && n < MAX_SURFACE_SAMPLES && (n + 1) * (other + 1) <= MAX_SPAN_SAMPLES * MAX_SPAN_SAMPLES
+    };
     loop {
-        let (us, knu_vec) = span_params_knots(&bu, pu);
-        let (vs, knv_vec) = span_params_knots(&bv, pv);
+        let (us, knu_vec) = span_params_knots_each(&bu, &pu);
+        let (vs, knv_vec) = span_params_knots_each(&bv, &pv);
         let mut grid: Vec<Vec<Vec3>> = Vec::with_capacity(us.len());
         for &u in &us {
             let mut row = Vec::with_capacity(vs.len());
@@ -1065,27 +1131,62 @@ fn refit_surface_spans(
             let o = match &outcome {
                 CertOutcome::Certified(b) => format!("certified bound {b:.3e}"),
                 CertOutcome::NeedsRefine { .. } => "needs refine".into(),
+                CertOutcome::FailedCells(c) => format!("{} failing cell(s)", c.len()),
                 CertOutcome::Uncertifiable => "UNCERTIFIABLE".into(),
             };
             eprintln!(
-                "[diag] refit_surface_spans spans {mu}x{mv} per-span {pu}x{pv} grid {}x{} tol {tol:.1e}: {o}",
+                "[diag] refit_surface_spans spans {mu}x{mv} per-span u{pu:?} v{pv:?} grid {}x{} tol {tol:.1e}: {o}",
                 us.len(),
                 vs.len()
             );
         }
+        // Spans to double, per direction.
+        let (mut su, mut sv) = (vec![false; mu], vec![false; mv]);
         match outcome {
             CertOutcome::Certified(bound) => return Ok((candidate, bound)),
             CertOutcome::NeedsRefine { refine_u, refine_v } => {
-                let nu = if refine_u && mu * pu * 2 < MAX_SPAN_SAMPLES { pu * 2 } else { pu };
-                let nv = if refine_v && mv * pv * 2 < MAX_SPAN_SAMPLES { pv * 2 } else { pv };
-                if nu == pu && nv == pv {
-                    return Err(SolidError::invalid_input(
-                        OP,
-                        "surface deformation fit exceeded sample budget before reaching certified tolerance",
-                    ));
+                su.fill(refine_u);
+                sv.fill(refine_v);
+            }
+            CertOutcome::FailedCells(cells) => {
+                let err_at = |u: f64, v: f64| -> Result<f64> {
+                    let want = map.map_point(k, surface.evaluate_point(k, Point2::new(u, v))?)?;
+                    let got = candidate.evaluate_point(k, Point2::new(u, v))?;
+                    Ok((got - want).length())
+                };
+                let bracket = |s: &[f64], x: f64| {
+                    let i = s.windows(2).position(|w| x <= w[1]).unwrap_or(s.len() - 2);
+                    (s[i], s[i + 1])
+                };
+                // At most a few cells per span pair are probed: the verdict is per span anyway.
+                let mut probed = vec![0u8; mu * mv];
+                for [ua, ub, va, vb] in cells {
+                    let (um, vm) = (0.5 * (ua + ub), 0.5 * (va + vb));
+                    let pair = span_of(&bu, um) * mv + span_of(&bv, vm);
+                    if probed[pair] >= 8 {
+                        continue;
+                    }
+                    probed[pair] += 1;
+                    let (u0, u1) = bracket(&us, um);
+                    let (v0, v1) = bracket(&vs, vm);
+                    let mu_ = 0.5 * (u0 + u1);
+                    let mv_ = 0.5 * (v0 + v1);
+                    let e_u = err_at(mu_, v0)?.max(err_at(mu_, v1)?);
+                    let e_v = err_at(u0, mv_)?.max(err_at(u1, mv_)?);
+                    let (iu_, iv_) = (span_of(&bu, um), span_of(&bv, vm));
+                    let big = 0.25 * tol;
+                    if diag() && probed[pair] == 1 {
+                        eprintln!("[diag]   failing cell u[{ua:.4},{ub:.4}] v[{va:.4},{vb:.4}]: midway err along u {e_u:.2e}, along v {e_v:.2e}");
+                    }
+                    match (e_u > big, e_v > big) {
+                        (true, false) => su[iu_] = true,
+                        (false, true) => sv[iv_] = true,
+                        _ => {
+                            su[iu_] = true;
+                            sv[iv_] = true;
+                        }
+                    }
                 }
-                pu = nu;
-                pv = nv;
             }
             CertOutcome::Uncertifiable => {
                 return Err(SolidError::invalid_input(
@@ -1093,6 +1194,25 @@ fn refit_surface_spans(
                     "surface deformation fit could not be certified over its UV cells",
                 ));
             }
+        }
+        let mut grew = false;
+        for i in 0..mu {
+            if su[i] && budget(&pu, i, pv.iter().sum()) {
+                pu[i] *= 2;
+                grew = true;
+            }
+        }
+        for i in 0..mv {
+            if sv[i] && budget(&pv, i, pu.iter().sum()) {
+                pv[i] *= 2;
+                grew = true;
+            }
+        }
+        if !grew {
+            return Err(SolidError::invalid_input(
+                OP,
+                "surface deformation fit exceeded sample budget before reaching certified tolerance",
+            ));
         }
     }
 }
@@ -1149,8 +1269,14 @@ fn blend_net_cost<'a>(
 enum CertOutcome {
     Certified(f64),
     NeedsRefine { refine_u: bool, refine_v: bool },
+    /// Prototype (lattice-deform): the surface cells (u0, u1, v0, v1) whose error is real or whose
+    /// bound stayed loose at the deepest split, at most `MAX_FAIL_CELLS` of them.
+    FailedCells(Vec<[f64; 4]>),
     Uncertifiable,
 }
+
+/// Most failing cells [`certify_surface_fit`] collects before it stops.
+const MAX_FAIL_CELLS: usize = 4096;
 
 /// Certify `|fitted(u, v) - Φ(orig(u, v))| <= tol` across every UV cell of `us × vs`
 /// using rounded-interval Mean-Value Form enclosures.
@@ -1230,6 +1356,7 @@ fn certify_surface_fit(
     let mut worst = 0.0_f64;
     let mut inspected: usize = 0;
     let mut any_uncertified = false;
+    let mut fails: Vec<[f64; 4]> = Vec::new();
 
     while let Some((ua, ub, va, vb, depth)) = work.pop() {
         k.check_cancelled(OP)?;
@@ -1272,10 +1399,11 @@ fn certify_surface_fit(
                     v3_norm_lower(err_mid)
                 );
             }
-            return Ok(CertOutcome::NeedsRefine {
-                refine_u: true,
-                refine_v: true,
-            });
+            fails.push([ua, ub, va, vb]);
+            if fails.len() >= MAX_FAIL_CELLS {
+                break;
+            }
+            continue;
         }
 
         let u_ivl = Ivl::new(ua, ub);
@@ -1340,10 +1468,11 @@ fn certify_surface_fit(
                     v3_norm_upper(err_mid)
                 );
             }
-            return Ok(CertOutcome::NeedsRefine {
-                refine_u: true,
-                refine_v: true,
-            });
+            fails.push([ua, ub, va, vb]);
+            if fails.len() >= MAX_FAIL_CELLS {
+                break;
+            }
+            continue;
         }
         if diag() {
             d_split_depth[depth.min(11)] += 1;
@@ -1377,6 +1506,9 @@ fn certify_surface_fit(
             refine_u: true,
             refine_v: true,
         });
+    }
+    if !fails.is_empty() {
+        return Ok(CertOutcome::FailedCells(fails));
     }
     Ok(CertOutcome::Certified(round_up(worst + extra)))
 }
@@ -1631,7 +1763,7 @@ fn refit_curve(
 
         match certify_curve_fit(k, curve, &candidate, &ts, map, tol)? {
             CertOutcome::Certified(bound) => return Ok((candidate, bound)),
-            CertOutcome::NeedsRefine { .. } => {
+            CertOutcome::NeedsRefine { .. } | CertOutcome::FailedCells(_) => {
                 if nt >= MAX_SAMPLES {
                     return Err(SolidError::invalid_input(
                         OP,
@@ -1708,15 +1840,15 @@ fn refit_curve_spans(
         if diag() {
             let o = match &outcome {
                 CertOutcome::Certified(b) => format!("certified bound {b:.3e}"),
-                CertOutcome::NeedsRefine { .. } => "needs refine".into(),
+                CertOutcome::NeedsRefine { .. } | CertOutcome::FailedCells(_) => "needs refine".into(),
                 CertOutcome::Uncertifiable => "UNCERTIFIABLE".into(),
             };
             eprintln!("[diag] refit_curve_spans spans {m} per-span {per} samples {n} tol {tol:.1e}: {o}");
         }
         match outcome {
             CertOutcome::Certified(bound) => return Ok((candidate, bound)),
-            CertOutcome::NeedsRefine { .. } if m * per * 2 < MAX_CURVE_SPAN_SAMPLES => per *= 2,
-            CertOutcome::NeedsRefine { .. } => {
+            CertOutcome::NeedsRefine { .. } | CertOutcome::FailedCells(_) if m * per * 2 < MAX_CURVE_SPAN_SAMPLES => per *= 2,
+            CertOutcome::NeedsRefine { .. } | CertOutcome::FailedCells(_) => {
                 return Err(SolidError::invalid_input(
                     OP,
                     "edge curve deformation fit exceeded sample budget before reaching certified tolerance",
