@@ -39,6 +39,7 @@
 pub mod affine;
 pub mod axial_section;
 pub mod bead;
+pub mod bend;
 pub mod blend;
 pub mod blend_definition;
 pub mod blend_surface;
@@ -161,6 +162,7 @@ pub mod symmetry;
 pub mod tangent;
 pub mod threads;
 pub mod trim;
+pub mod twist;
 pub mod untrim;
 pub mod vertex_chamfer;
 pub mod vertex_meet;
