@@ -19,6 +19,7 @@ pub mod brep;
 pub mod law;
 mod straight;
 pub mod surface_map;
+pub mod taper_map;
 pub mod twist_map;
 
 use crate::error::Result;
@@ -31,6 +32,7 @@ pub use law::{Continuity, Law};
 pub use surface_map::{
     is_valid_direction, MapMode, ProjectionMode, SurfaceToSurfaceMap, SurfaceToSurfaceOptions,
 };
+pub use taper_map::TaperMap;
 pub use twist_map::TwistMap;
 
 /// Closed 3D interval box `[x, y, z]`, each coordinate stored as `(lo, hi)`.

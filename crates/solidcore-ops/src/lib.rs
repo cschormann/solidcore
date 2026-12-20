@@ -162,6 +162,7 @@ pub mod symmetry;
 pub mod tangent;
 pub mod threads;
 pub mod trim;
+pub mod taper;
 pub mod twist;
 pub mod untrim;
 pub mod vertex_chamfer;
