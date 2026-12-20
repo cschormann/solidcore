@@ -462,7 +462,12 @@ fn deform_brep_with(
             None => map,
         };
         if exact {
-            if let Some(image) = face_map.exact_surface(k, surface, &domain)? {
+            if let Some(mut image) = face_map.exact_surface(k, surface, &domain)? {
+                // Prototype (lattice-deform): a plane image whose points the map moves within
+                // it (a taper's or twist's end face) is the same bounded plane, whose parameter
+                // range may no longer hold the moved face, where the trims' certificate cannot
+                // evaluate it: widen the range to the images of the face's box, with margin.
+                widen_plane_over_image(k, &mut image, surface, &domain, face_map)?;
                 // Exact: no fit error for the trims' certificate to allow for.
                 mapped_surfaces.insert(f, image);
                 surface_bounds.insert(f, slack);
@@ -972,6 +977,42 @@ fn face_clip_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Box3>> {
     // map in proportion, and the budget is a share of the fit tolerance).
     let grow = 1e-9 + 16.0 * f64::EPSILON * lo.iter().chain(&hi).fold(0.0_f64, |m, x| m.max(x.abs()));
     Ok(Some(std::array::from_fn(|i| (lo[i] - grow, hi[i] + grow))))
+}
+
+/// Prototype (lattice-deform): a [`SurfaceKind::Plane`] `image` of `surface` over `domain`
+/// gets its parameter range widened to hold the projections of `map`'s images of a grid of the
+/// face's box, grown by a quarter of the span and 1 mm each way. (Not a bound: a range still too
+/// small fails the trims' certificate, and the deform is redone without exact images.)
+fn widen_plane_over_image(
+    k: &Kernel,
+    image: &mut Surface,
+    surface: &Surface,
+    domain: &Extent2d,
+    map: &dyn SpaceMap,
+) -> Result<()> {
+    let SurfaceKind::Plane(plane) = image.kind() else {
+        return Ok(());
+    };
+    let cur = plane.natural_uv_domain();
+    let (mut u0, mut u1, mut v0, mut v1) = (cur.u_min(), cur.u_max(), cur.v_min(), cur.v_max());
+    const N: u32 = 8;
+    for i in 0..=N {
+        for j in 0..=N {
+            let uv = domain.evaluate(f64::from(i) / f64::from(N), f64::from(j) / f64::from(N));
+            let q = map.map_point(k, surface.evaluate_point(k, uv)?)?;
+            let w = plane.project_point_to_uv_domain(q);
+            (u0, u1, v0, v1) = (u0.min(w.x), u1.max(w.x), v0.min(w.y), v1.max(w.y));
+        }
+    }
+    let (gu, gv) = (0.25 * (u1 - u0) + 1.0, 0.25 * (v1 - v0) + 1.0);
+    let wide = Extent2d::from_bounds(u0 - gu, v0 - gv, u1 + gu, v1 + gv);
+    if !(wide.u_min().is_finite() && wide.u_max().is_finite() && wide.v_min().is_finite() && wide.v_max().is_finite()) {
+        return Ok(());
+    }
+    if let SurfaceKind::Plane(plane) = image.kind_mut() {
+        plane.update_analytical_domain(&wide);
+    }
+    Ok(())
 }
 
 /// The piece of `map` ([`SpaceMap::pieces`]) for a face: the one whose gap from the map
