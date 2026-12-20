@@ -80,6 +80,8 @@ const SAMPLED_FIT_SHARE: f64 = 0.25;
 
 /// Maximum sub-intervals inspected while certifying one curve fit, boundary edge, or trim gap.
 const MAX_CERT_CURVE_SPANS: usize = 4_096;
+/// Prototype (lattice-deform): the curve certificate's span budget per span it starts from.
+const CERT_SPANS_PER_START_SPAN: usize = 64;
 
 /// Maximum subdivision depth during interval certification.
 const MAX_CERT_DEPTH: usize = 10;
@@ -412,6 +414,8 @@ fn deform_brep_with(
     // stay on the fitted surface. `SC_DEFORM_MARGIN=0` keeps `face_uv_domain`'s own margin.
     let margin: f64 = std::env::var("SC_DEFORM_MARGIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.02);
     let mut refitted_faces: BTreeSet<FaceId> = BTreeSet::new();
+    // Faces given a ruled image: their edges are fitted as its lines were (see step 3).
+    let mut ruled_faces: BTreeSet<FaceId> = BTreeSet::new();
     let mut mapped_surfaces: BTreeMap<FaceId, Surface> = BTreeMap::new();
     let mut surface_bounds: BTreeMap<FaceId, f64> = BTreeMap::new();
     // Faces left to refit: the face, its fit domain, its piece and the piece's slack.
@@ -453,6 +457,7 @@ fn deform_brep_with(
         }
         let face_tol = fit_tol - slack;
         if let Some((image, bound)) = ruled_image(k, surface, &domain, face_map, face_tol)? {
+            ruled_faces.insert(f);
             mapped_surfaces.insert(f, image);
             surface_bounds.insert(f, round_up(bound + slack));
             continue;
@@ -573,8 +578,25 @@ fn deform_brep_with(
         };
         let start_pt = pin(topo_edge::start_vertex(&out, e)?, c0);
         let end_pt = pin(topo_edge::end_vertex(&out, e)?, c1);
-        let (refitted, bound) =
-            refit_curve(k, curve, interval, start_pt, end_pt, edge_map, fit_tol - slack)?;
+        // An edge of a face with a ruled image takes the fit its lines had (jamnut's pieced
+        // fit, from the same start): the image's boundary is then that same curve, and the
+        // trim gap stays near zero. Our span-wise fit of it would differ by both fits' errors.
+        let on_ruled = !ruled_faces.is_empty()
+            && topo_edge::faces(&out, e, None)?.iter().any(|f| ruled_faces.contains(f));
+        let (refitted, bound) = if on_ruled {
+            let (c, b, _) = refit_curve_from(
+                k,
+                curve,
+                interval,
+                (start_pt, end_pt),
+                edge_map,
+                fit_tol - slack,
+                9,
+            )?;
+            (c, b)
+        } else {
+            refit_curve(k, curve, interval, start_pt, end_pt, edge_map, fit_tol - slack)?
+        };
         mapped_curves.insert(e, refitted);
         edge_bounds.insert(e, round_up(bound + slack));
     }
@@ -1619,6 +1641,66 @@ fn refit_surface_spans(
         }
         let nurb = interp_dense(&grid, &us, &vs, knu_vec, knv_vec)?;
         let candidate = Surface::new(SurfaceKind::BSpline(BSplineSurface::from_nurb(nurb, false)));
+        // jamnut's sampled check, per span: where the fit's error sampled midway between its
+        // samples already uses more than `SAMPLED_FIT_SHARE` of `tol`, those spans are doubled
+        // before any proof is tried. Proving a fit that close to `tol` costs far more cells, and
+        // a fit within the share leaves room for the edges and trims. Off with
+        // `SC_DEFORM_SAMPLED=0`.
+        if std::env::var("SC_DEFORM_SAMPLED").map_or(true, |v| v != "0") {
+            let big = SAMPLED_FIT_SHARE * tol;
+            let err_at = |u: f64, v: f64| -> Result<f64> {
+                let want = map.map_point(k, surface.evaluate_point(k, Point2::new(u, v))?)?;
+                let got = candidate.evaluate_point(k, Point2::new(u, v))?;
+                Ok((got - want).length())
+            };
+            let (mut su, mut sv) = (vec![false; mu], vec![false; mv]);
+            let mut worst = 0.0_f64;
+            for pu_ in us.windows(2) {
+                let &[ua, ub] = pu_ else { continue };
+                let um = 0.5 * (ua + ub);
+                let iu_ = span_of(&bu, um);
+                for pv_ in vs.windows(2) {
+                    let &[va, vb] = pv_ else { continue };
+                    let vm = 0.5 * (va + vb);
+                    let iv_ = span_of(&bv, vm);
+                    let (e_u, e_v, e_c) = (err_at(um, va)?, err_at(ua, vm)?, err_at(um, vm)?);
+                    worst = worst.max(e_u).max(e_v).max(e_c);
+                    if e_u > big {
+                        su[iu_] = true;
+                    }
+                    if e_v > big {
+                        sv[iv_] = true;
+                    }
+                    if e_c > big && e_u <= big && e_v <= big {
+                        su[iu_] = true;
+                        sv[iv_] = true;
+                    }
+                }
+            }
+            let mut grew = false;
+            for i in 0..mu {
+                if su[i] && budget(&pu, i, pv.iter().sum()) {
+                    pu[i] *= 2;
+                    grew = true;
+                }
+            }
+            for i in 0..mv {
+                if sv[i] && budget(&pv, i, pu.iter().sum()) {
+                    pv[i] *= 2;
+                    grew = true;
+                }
+            }
+            if grew {
+                if diag() {
+                    eprintln!(
+                        "[diag] refit_surface_spans grid {}x{} tol {tol:.1e}: sampled error {worst:.3e} > {big:.3e}, refined before proving",
+                        us.len(),
+                        vs.len()
+                    );
+                }
+                continue;
+            }
+        }
         let outcome = certify_surface_fit(k, surface, &candidate, &us, &vs, map, tol)?;
         if diag() {
             let o = match &outcome {
@@ -2193,15 +2275,14 @@ fn certify_surface_fit(
     // Once the third-order bound has passed a cell of this fit, the first-order one (which
     // passes only where the fit's curvature is next to nothing) is no longer tried first.
     let mut third_passes = false;
+    // lattice-deform: a map without third derivatives says so on its first cell; the third-order
+    // try, which evaluates both surfaces' third jets before asking the map, is not repeated.
+    let mut no_third = false;
 
     while let Some((ua, ub, va, vb, depth)) = work.pop() {
         k.check_cancelled(OP)?;
         let um = 0.5 * (ua + ub);
         let vm = 0.5 * (va + vb);
-        if passed_from.is_some_and(|d| depth < d) {
-            push_quarters(&mut work, ua, ub, va, vb, um, vm, depth);
-            continue;
-        }
         inspected += 1;
         if inspected > cap {
             any_uncertified = true;
@@ -2245,6 +2326,17 @@ fn certify_surface_fit(
             }
             continue;
         }
+        // jamnut: neighbouring cells of one fit need about the same depth, so a cell shallower
+        // than the shallowest that has passed is quartered without trying its bounds. Only
+        // after its midpoint check (lattice-deform): a cell whose midpoint error is real is
+        // collected as it is, so span refinement sees where the fit is wrong. And only once
+        // the third-order bound passes (lattice-deform): with the second-order one the first
+        // depth passed is often deeper than its neighbours need, and the skip never tries the
+        // shallower cells that would pass (3x the cells for a lattice-twisted hole).
+        if third_passes && passed_from.is_some_and(|d| depth < d) {
+            push_quarters(&mut work, ua, ub, va, vb, um, vm, depth);
+            continue;
+        }
 
         let u_ivl = Ivl::new(ua, ub);
         let v_ivl = Ivl::new(va, vb);
@@ -2285,16 +2377,22 @@ fn certify_surface_fit(
         // derivatives.
         let higher = if first_order <= tol {
             f64::INFINITY
-        } else if let Some(third) = surface_cell_taylor3_bound(
-            k,
-            &orig_prep,
-            &fit_prep,
-            map,
-            (um, vm),
-            (u_ivl, v_ivl),
-            err_mid,
-            p_mid_box,
-        )? {
+        } else if let Some(third) = if no_third {
+            None
+        } else {
+            let t = surface_cell_taylor3_bound(
+                k,
+                &orig_prep,
+                &fit_prep,
+                map,
+                (um, vm),
+                (u_ivl, v_ivl),
+                err_mid,
+                p_mid_box,
+            )?;
+            no_third = t.is_none();
+            t
+        } {
             third_passes |= third <= tol;
             third
         } else {
@@ -2705,7 +2803,9 @@ fn refit_curve(
     tol: f64,
 ) -> Result<(Curve, f64)> {
     // Prototype (lattice-deform): fit span by span; `SC_DEFORM_SPANS=0` restores the pieced fit.
-    if std::env::var("SC_DEFORM_SPANS").map_or(true, |v| v != "0") {
+    if std::env::var("SC_DEFORM_SPANS").map_or(true, |v| v != "0")
+        && std::env::var("SC_DEFORM_CURVE_SPANS").map_or(true, |v| v != "0")
+    {
         return refit_curve_spans(k, curve, interval, start_pt, end_pt, map, tol);
     }
     let ends = (start_pt, end_pt);
@@ -2862,6 +2962,25 @@ fn refit_curve_spans(
         let cpts = x.into_iter().map(|p| Vec3::new(p[0], p[1], p[2]).to_cpoint()).collect();
         let nurb = NurbCurve::new(cpts, 3, knots)?;
         let candidate = Curve::new(CurveKind::BSpline(BSplineCurve::from_nurb(nurb, 3, false)));
+        // As for surfaces (jamnut's sampled check): a fit whose error sampled between its
+        // samples uses more than `SAMPLED_FIT_SHARE` of `tol` is refined before it is proved.
+        if m * per * 2 < MAX_CURVE_SPAN_SAMPLES && std::env::var("SC_DEFORM_SAMPLED").map_or(true, |v| v != "0") {
+            let mut worst = 0.0_f64;
+            for w in ts.windows(2) {
+                for f in [0.25, 0.5, 0.75] {
+                    let t = w[0] + f * (w[1] - w[0]);
+                    let want = map.map_point(k, curve.evaluate_point(k, t)?)?;
+                    worst = worst.max((candidate.evaluate_point(k, t)? - want).length());
+                }
+            }
+            if worst > SAMPLED_FIT_SHARE * tol {
+                if diag() {
+                    eprintln!("[diag] refit_curve_spans spans {m} per-span {per}: sampled error {worst:.3e}, refined before proving");
+                }
+                per *= 2;
+                continue;
+            }
+        }
         let outcome = certify_curve_fit(k, curve, &candidate, &ts, map, tol)?;
         if diag() {
             let o = match &outcome {
@@ -2905,11 +3024,19 @@ fn certify_curve_fit(
 
     let mut worst = 0.0_f64;
     let mut inspected: usize = 0;
+    // lattice-deform, after jamnut's surface cap: a finer fit starts from more spans, so its
+    // budget grows with them. Under a fixed cap, refining a fit whose bounds only need
+    // smaller spans (a source enclosure loose across a twist's end plane) exhausts it sooner.
+    let cap = MAX_CERT_CURVE_SPANS.max(work.len().saturating_mul(CERT_SPANS_PER_START_SPAN));
+    let (mut d_mid, mut d_slack, mut d_first) = (0.0_f64, 0.0_f64, 0.0_f64);
 
     while let Some((ta, tb, depth)) = work.pop() {
         k.check_cancelled(OP)?;
         inspected += 1;
-        if inspected > MAX_CERT_CURVE_SPANS {
+        if inspected > cap {
+            if diag() {
+                eprintln!("[diag]   curve span cap {cap} hit; worst so far {worst:.3e}; max mid err {d_mid:.3e} max slack {d_slack:.3e} max 1st {d_first:.3e}; curve {}", curve_summary(orig, ts));
+            }
             return Ok(CertOutcome::NeedsRefine {
                 refine_u: true,
                 refine_v: false,
@@ -2964,6 +3091,11 @@ fn certify_curve_fit(
             let dphi_dt = mat_mul_v3(jac, orig_dp);
             let rem = v3_scale(v3_sub(fit_dp, dphi_dt), dt);
             let total = v3_add(v3_add(err_mid, rem), box_to_v3(slack));
+            if diag() {
+                d_mid = d_mid.max(v3_norm_upper(err_mid));
+                d_slack = d_slack.max(slack.iter().map(|(l, h)| l.abs().max(h.abs())).fold(0.0, f64::max));
+                d_first = d_first.max(v3_norm_upper(total));
+            }
             v3_norm_upper(total)
         } else {
             f64::INFINITY
