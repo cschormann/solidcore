@@ -442,6 +442,11 @@ fn deform_brep_with(
             Some((i, slack)) if i < pieces.len() => (Some(i), slack),
             _ => (None, 0.0),
         };
+        if diag() && !pieces.is_empty() {
+            let kind = format!("{:?}", surface.kind());
+            let kind: String = kind.split(['(', ' ', '{']).next().unwrap_or("?").into();
+            eprintln!("[diag] face {f:?} ({kind}) trims u[{:.4},{:.4}] v[{:.4},{:.4}]: piece {piece:?} slack {slack:.2e}", trims.u_min(), trims.u_max(), trims.v_min(), trims.v_max());
+        }
         let face_map: &dyn SpaceMap = match piece {
             Some(i) => pieces[i].as_ref(),
             None => map,
@@ -964,9 +969,16 @@ fn surface_piece(
             return Ok(best);
         }
     }
-    let Some(prep) = PreparedSurface::of(k, surface)? else {
-        return Ok(None);
+    // lattice-deform: a procedural blend through its NURBS net, every box grown by the net's
+    // bound (`|S - net| <= pad`), as the fit certificate does (`blend_net_cost`).
+    let (prep, pad) = match PreparedSurface::of(k, surface)? {
+        Some(p) => (p, 0.0),
+        None => match PreparedSurface::of_blend_net(k, surface)? {
+            Some(pb) => pb,
+            None => return Ok(None),
+        },
     };
+    let grown = |b: Box3| -> Box3 { b.map(|(lo, hi)| (lo - pad, hi + pad)) };
     let mut best: Option<(usize, f64)> = None;
     'piece: for i in 0..count {
         k.check_cancelled(OP)?;
@@ -988,7 +1000,7 @@ fn surface_piece(
             let Some(mid) = prep.jet_ivl(Ivl::from(um), Ivl::from(vm), 0)? else {
                 continue 'piece;
             };
-            match map.piece_gap(i, v3_to_box(mid.p)) {
+            match map.piece_gap(i, grown(v3_to_box(mid.p))) {
                 Some(g) if g <= budget => {}
                 _ => continue 'piece,
             }
@@ -1003,7 +1015,7 @@ fn surface_piece(
                     v3_scale(cell.sv, v_ivl - Ivl::from(vm)),
                 ),
             );
-            let gap = map.piece_gap(i, v3_to_box(v3_meet(mvf, cell.p)));
+            let gap = map.piece_gap(i, grown(v3_to_box(v3_meet(mvf, cell.p))));
             match gap {
                 Some(g) if g <= budget => worst = worst.max(g),
                 Some(_) => {
@@ -2340,14 +2352,13 @@ fn certify_surface_fit(
 
         let u_ivl = Ivl::new(ua, ub);
         let v_ivl = Ivl::new(va, vb);
-        let first_order = if third_passes {
-            f64::INFINITY
-        } else {
+        // The first-order (mean value) bound; `None` where a surface has no jet over the cell.
+        let first_order_of = || -> Result<Option<f64>> {
             let Some(orig_cell) = orig_prep.jet_ivl(u_ivl, v_ivl, 1)? else {
-                return Ok(CertOutcome::Uncertifiable);
+                return Ok(None);
             };
             let Some(fit_cell) = fit_prep.jet_ivl(u_ivl, v_ivl, 1)? else {
-                return Ok(CertOutcome::Uncertifiable);
+                return Ok(None);
             };
             // lattice-deform: the cell's box met with its centred form, much tighter on a
             // curved source than the plain enclosure.
@@ -2359,7 +2370,7 @@ fn certify_surface_fit(
                 u_ivl - Ivl::from(um),
                 v_ivl - Ivl::from(vm),
             );
-            if let Some((jac, slack)) = map.enclose_jet(k, cell_box)? {
+            Ok(Some(if let Some((jac, slack)) = map.enclose_jet(k, cell_box)? {
                 let du = u_ivl - Ivl::from(um);
                 let dv = v_ivl - Ivl::from(vm);
                 let dphi_du = mat_mul_v3(jac, orig_cell.su);
@@ -2370,12 +2381,34 @@ fn certify_surface_fit(
                 v3_norm_upper(total)
             } else {
                 f64::INFINITY
-            }
+            }))
+        };
+        let second_order_of = || {
+            surface_cell_taylor_bound(
+                k,
+                &orig_prep,
+                &fit_prep,
+                map,
+                (um, vm),
+                (u_ivl, v_ivl),
+                err_mid,
+                p_mid_box,
+            )
+        };
+        let first_order = if third_passes {
+            f64::INFINITY
+        } else {
+            let Some(b) = first_order_of()? else {
+                return Ok(CertOutcome::Uncertifiable);
+            };
+            b
         };
         // A cell the first-order bound certifies keeps that bound; only where it fails is
         // the third-order bound tried, or the second-order one for a map without third
-        // derivatives.
-        let higher = if first_order <= tol {
+        // derivatives, or where the third-order one cannot be formed (lattice-deform: a cell
+        // across a knot line where the source is less smooth than third order needs, such as a
+        // blend net's, encloses its third partials as unbounded).
+        let mut higher = if first_order <= tol {
             f64::INFINITY
         } else if let Some(third) = if no_third {
             None
@@ -2394,19 +2427,27 @@ fn certify_surface_fit(
             t
         } {
             third_passes |= third <= tol;
-            third
+            if third.is_finite() {
+                third
+            } else {
+                second_order_of()?
+            }
         } else {
-            surface_cell_taylor_bound(
-                k,
-                &orig_prep,
-                &fit_prep,
-                map,
-                (um, vm),
-                (u_ivl, v_ivl),
-                err_mid,
-                p_mid_box,
-            )?
+            second_order_of()?
         };
+        // lattice-deform: once the third-order bound has passed elsewhere the first-order one is
+        // skipped (jamnut), but where the higher-order bound then fails it is still tried, with
+        // the second-order one: else such a cell could never pass.
+        let mut first_order = first_order;
+        if third_passes && first_order.is_infinite() && higher > tol {
+            let Some(b) = first_order_of()? else {
+                return Ok(CertOutcome::Uncertifiable);
+            };
+            first_order = b;
+            if first_order > tol {
+                higher = higher.min(second_order_of()?);
+            }
+        }
         let bound = first_order.min(higher);
 
         if bound <= tol {
