@@ -428,16 +428,26 @@ fn deform_brep_with(
         // margin may reach past it (the piece is smooth there too, so the fit is unaffected).
         let trims =
             calculate_uv_domain_from_uv_trim_curves(k, &mut out, f, true, false, false)?.domain;
+        let piece = if pieces.is_empty() {
+            None
+        } else {
+            let surface = out
+                .face(f)?
+                .surface
+                .clone()
+                .ok_or_else(|| SolidError::invalid_input(OP, "face surface"))?;
+            // lattice-deform: the piece need only agree with the map on the face, not on the
+            // whole box of its trims (a fillet's curved end trims put the box's corners past
+            // a twist's end plane, where no piece agrees with it). Every box is met with the
+            // face's tight box (proved over the trimmed face).
+            let clip = face_clip_box(k, &out, f)?;
+            surface_piece(k, map, &surface, &trims, PIECE_SHARE * fit_tol, clip)?
+        };
         let surface = out
             .face(f)?
             .surface
             .as_ref()
             .ok_or_else(|| SolidError::invalid_input(OP, "face surface"))?;
-        let piece = if pieces.is_empty() {
-            None
-        } else {
-            surface_piece(k, map, surface, &trims, PIECE_SHARE * fit_tol)?
-        };
         let (piece, slack) = match piece {
             Some((i, slack)) if i < pieces.len() => (Some(i), slack),
             _ => (None, 0.0),
@@ -944,6 +954,26 @@ fn check_boundary_edge_fixed(
     Ok(())
 }
 
+/// Prototype (lattice-deform): the tight box of face `f` (proved over the trimmed face),
+/// grown by 1e-9 and a few ulps; `None` where it cannot be had.
+fn face_clip_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Box3>> {
+    let e = match crate::query::face::p3::calculate_tight_bounding_box(k, b, f) {
+        Ok(e) => e,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let (lo, hi) = (e.min(), e.max());
+    let (lo, hi) = ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
+    if !lo.iter().chain(&hi).all(|x| x.is_finite()) || (0..3).any(|i| lo[i] > hi[i]) {
+        return Ok(None);
+    }
+    // The box is of the surface's points on the face, so only its own accuracy is covered
+    // (not the face's modelling tolerance: past a twist's end plane a piece parts from the
+    // map in proportion, and the budget is a share of the fit tolerance).
+    let grow = 1e-9 + 16.0 * f64::EPSILON * lo.iter().chain(&hi).fold(0.0_f64, |m, x| m.max(x.abs()));
+    Ok(Some(std::array::from_fn(|i| (lo[i] - grow, hi[i] + grow))))
+}
+
 /// The piece of `map` ([`SpaceMap::pieces`]) for a face: the one whose gap from the map
 /// ([`SpaceMap::piece_gap`]) over `surface` on `trims` (the box of the face's trims, which
 /// holds it) is least and at most `budget`, with that gap; `None` where none is. The gap is
@@ -956,13 +986,20 @@ fn surface_piece(
     surface: &Surface,
     trims: &Extent2d,
     budget: f64,
+    clip: Option<Box3>,
 ) -> Result<Option<(usize, f64)>> {
     let count = map.pieces().len();
     // First the hull of the control points of the surface's part over the trims: tight for a
     // face whose edge lies on a plane a piece ends at.
     if let Some(hull) = surface_hull_box(k, surface, trims)? {
         let best = (0..count)
-            .filter_map(|i| map.piece_gap(i, hull).map(|g| (i, g)))
+            .filter_map(|i| {
+                let h = match clip {
+                    Some(c) => std::array::from_fn(|j| (hull[j].0.max(c[j].0), hull[j].1.min(c[j].1))),
+                    None => hull,
+                };
+                map.piece_gap(i, h).map(|g| (i, g))
+            })
             .filter(|&(_, g)| g <= budget)
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if best.is_some() {
@@ -978,7 +1015,13 @@ fn surface_piece(
             None => return Ok(None),
         },
     };
-    let grown = |b: Box3| -> Box3 { b.map(|(lo, hi)| (lo - pad, hi + pad)) };
+    // The box met with `clip`; `None` where they do not meet, so the face has no point there.
+    let grown = |b: Box3| -> Option<Box3> {
+        let b = b.map(|(lo, hi)| (lo - pad, hi + pad));
+        let Some(c) = clip else { return Some(b) };
+        let m: Box3 = std::array::from_fn(|i| (b[i].0.max(c[i].0), b[i].1.min(c[i].1)));
+        m.iter().all(|&(lo, hi)| lo <= hi).then_some(m)
+    };
     let mut best: Option<(usize, f64)> = None;
     'piece: for i in 0..count {
         k.check_cancelled(OP)?;
@@ -1000,9 +1043,12 @@ fn surface_piece(
             let Some(mid) = prep.jet_ivl(Ivl::from(um), Ivl::from(vm), 0)? else {
                 continue 'piece;
             };
-            match map.piece_gap(i, grown(v3_to_box(mid.p))) {
-                Some(g) if g <= budget => {}
-                _ => continue 'piece,
+            // (a middle off the face decides nothing: the cell is bounded below)
+            if let Some(m) = grown(v3_to_box(mid.p)) {
+                match map.piece_gap(i, m) {
+                    Some(g) if g <= budget => {}
+                    _ => continue 'piece,
+                }
             }
             let (u_ivl, v_ivl) = (Ivl::new(u0, u1), Ivl::new(v0, v1));
             let Some(cell) = prep.jet_ivl(u_ivl, v_ivl, 1)? else {
@@ -1015,7 +1061,10 @@ fn surface_piece(
                     v3_scale(cell.sv, v_ivl - Ivl::from(vm)),
                 ),
             );
-            let gap = map.piece_gap(i, grown(v3_to_box(v3_meet(mvf, cell.p))));
+            let Some(cell_box) = grown(v3_to_box(v3_meet(mvf, cell.p))) else {
+                continue; // no point of the face in this cell
+            };
+            let gap = map.piece_gap(i, cell_box);
             match gap {
                 Some(g) if g <= budget => worst = worst.max(g),
                 Some(_) => {
